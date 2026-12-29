@@ -1,22 +1,18 @@
+import base64
 import io
+import re
 import time
 from datetime import date
+from html.parser import HTMLParser
 import pandas as pd
 import requests
 import streamlit as st
 
 st.set_page_config(page_title="Portal SO & Daily Performance", page_icon="📊", layout="wide")
 
-APP_PASSWORD = "AREA21KDR"
-
-API_ENDPOINTS = {
-    "so": "https://app.alfastore.co.id/prd/api/rpt/laporan_so/prosentase_so",
-    "daily": "https://app.alfastore.co.id/prd/api/rpt/laporan/daily_performance",
-}
-
-# Biarkan kosong agar tidak perlu NIK.
-# Jika server API ternyata mewajibkan userId, isi di sini (misal: "20010907").
-DEFAULT_USER_ID = ""
+SUPABASE_URL = "https://zgzrjgnjndkuciqcfgst.supabase.co"
+SUPABASE_ANON_KEY = "sb_publishable_5MUokdbOPtGJSMxevg_kZQ_FOWTcWpR"
+EMAIL_DOMAIN = "klerek.local"
 
 ALLOWED_STORES = {
     "2M22": "KSO BEDALI KEDIRI", "2M54": "RAYA KANDAT KEDIRI", "2M63": "WATES BARU KEDIRI",
@@ -29,72 +25,224 @@ ALLOWED_STORES = {
 }
 
 
-def pick_field(obj: dict, keys: list, fallback=0):
-    up = {str(k).upper().strip(): v for k, v in (obj or {}).items()}
-    for k in keys:
-        val = up.get(k.upper())
-        if val is not None and val != "":
-            return val
-    return fallback
+class SimpleTableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tables = []
+        self._in_table = 0
+        self._cur_table = None
+        self._in_section = "tbody"
+        self._cur_row = None
+        self._cur_cell = None
+        self._cur_colspan = 1
+
+    def handle_starttag(self, tag, attrs):
+        attrs_d = dict(attrs)
+        if tag == "table":
+            self._in_table += 1
+            if self._in_table == 1:
+                self._cur_table = {"thead": [], "tbody": []}
+                self._in_section = "tbody"
+        elif self._in_table == 1:
+            if tag == "thead":
+                self._in_section = "thead"
+            elif tag == "tbody":
+                self._in_section = "tbody"
+            elif tag == "tr":
+                self._cur_row = []
+            elif tag in ("td", "th") and self._cur_row is not None:
+                self._cur_cell = []
+                try:
+                    self._cur_colspan = max(1, int(attrs_d.get("colspan", 1)))
+                except ValueError:
+                    self._cur_colspan = 1
+
+    def handle_data(self, data):
+        if self._in_table == 1 and self._cur_cell is not None:
+            self._cur_cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._in_table == 1 and self._cur_cell is not None:
+            txt = re.sub(r"\s+", " ", "".join(self._cur_cell).replace("\xa0", " ")).strip()
+            self._cur_row.append((txt, self._cur_colspan))
+            self._cur_cell = None
+        elif tag == "tr" and self._in_table == 1 and self._cur_row is not None:
+            if self._cur_table is not None and self._cur_row:
+                self._cur_table[self._in_section].append(self._cur_row)
+            self._cur_row = None
+        elif tag == "table":
+            if self._in_table == 1 and self._cur_table is not None:
+                self.tables.append(self._cur_table)
+                self._cur_table = None
+            self._in_table = max(0, self._in_table - 1)
 
 
-def to_number(val):
+def parse_num(val):
+    if val is None:
+        return None
     if isinstance(val, (int, float)):
-        return val
-    if not isinstance(val, str):
-        return 0 if val is None else val
-    cleaned = "".join(ch for ch in val if ch.isdigit() or ch in ",.-").strip()
-    if not cleaned:
-        return 0
-    if "," in cleaned and cleaned.rfind(",") > cleaned.rfind("."):
-        normalized = cleaned.replace(".", "").replace(",", ".")
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    neg = s.startswith("-") or (s.startswith("(") and s.endswith(")"))
+    s = re.sub(r"[()Rp\s]", "", s, flags=re.IGNORECASE).lstrip("-")
+    if re.match(r"^\d{1,3}(\.\d{3})+(,\d+)?$", s):
+        s = s.replace(".", "").replace(",", ".")
+    elif re.match(r"^\d{1,3}(,\d{3})+(\.\d+)?$", s):
+        s = s.replace(",", "")
     else:
-        normalized = cleaned.replace(",", "")
+        s = s.replace(",", ".")
     try:
-        return float(normalized)
+        n = float(s)
+        return -abs(n) if neg else n
     except ValueError:
-        return val
+        return None
 
 
-def normalize_rows(data):
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for key in ("data", "result", "rows", "records", "items"):
-            candidate = data.get(key)
-            if isinstance(candidate, list):
-                return candidate
-            if isinstance(candidate, dict):
-                return [candidate]
-        upper_keys = {str(k).upper() for k in data.keys()}
-        if upper_keys & {"NET_SALES", "SPD", "STD", "APC", "PLU", "RAK", "GM_RUPIAH", "GM%"}:
-            return [data]
-    return []
+def parse_daily_performance_html(html_str: str) -> dict:
+    parser = SimpleTableParser()
+    parser.feed(html_str)
+    avg_cells, tot_cells = None, None
+    for tbl in parser.tables:
+        for row in tbl["thead"] + tbl["tbody"]:
+            cells = [c[0] for c in row]
+            if not cells:
+                continue
+            first = cells[0].upper()
+            if first == "AVG":
+                avg_cells = cells
+            elif first == "TOTAL":
+                tot_cells = cells
 
-
-def call_api(action: str, store_id: str, tgl_str: str, token: str = ""):
-    url = API_ENDPOINTS[action]
-    params = {
-        "storeId": store_id,
-        "dateTx": tgl_str,
-        "tanggal": tgl_str,
+    res = {
+        "NET_SALES": 0,
+        "SPD": 0,
+        "STD": 0,
+        "APC": 0,
+        "GM%": 0,
+        "GM_RUPIAH": 0,
     }
-    if DEFAULT_USER_ID:
-        params["userId"] = DEFAULT_USER_ID
+    if tot_cells and len(tot_cells) > 1:
+        net = parse_num(tot_cells[1])
+        if net is not None:
+            res["NET_SALES"] = round(net)
+    if avg_cells:
+        if len(avg_cells) > 1:
+            spd = parse_num(avg_cells[1])
+            if spd is not None:
+                res["SPD"] = round(spd)
+        if len(avg_cells) > 5:
+            std = parse_num(avg_cells[5])
+            if std is not None:
+                res["STD"] = round(std, 2)
+        if len(avg_cells) > 7:
+            apc = parse_num(avg_cells[7])
+            if apc is not None:
+                res["APC"] = round(apc)
+        if len(avg_cells) > 9:
+            gm_pct = parse_num(avg_cells[9])
+            if gm_pct is not None:
+                res["GM%"] = round(gm_pct, 2)
 
-    headers = {"Accept": "application/json"}
-    if token.strip():
-        headers["Authorization"] = f"Bearer {token.strip()}"
+    if res["NET_SALES"] and res["GM%"]:
+        res["GM_RUPIAH"] = round(res["NET_SALES"] * res["GM%"] / 100)
+    return res
 
-    resp = requests.get(url, params=params, headers=headers, timeout=30)
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
 
-    payload = resp.json()
-    if isinstance(payload, dict) and str(payload.get("status", "")).lower() == "error":
-        raise RuntimeError(payload.get("message", "API mengembalikan status error"))
+def parse_so_html(html_str: str) -> list:
+    parser = SimpleTableParser()
+    parser.feed(html_str)
+    if not parser.tables:
+        return []
+    best = max(parser.tables, key=lambda t: len(t["thead"]) + len(t["tbody"]))
+    thead_trs = best["thead"]
+    tbody_trs = best["tbody"]
+    all_trs = tbody_trs if tbody_trs else thead_trs
 
-    return normalize_rows(payload)
+    headers = []
+    if len(thead_trs) == 1:
+        headers = [txt for txt, _ in thead_trs[0]]
+    elif len(thead_trs) >= 2:
+        r0 = thead_trs[0]
+        r1 = [txt for txt, _ in thead_trs[1]]
+        r1_idx = 0
+        for txt, cs in r0:
+            if cs > 1:
+                for _ in range(cs):
+                    sub = r1[r1_idx] if r1_idx < len(r1) else ""
+                    r1_idx += 1
+                    headers.append(f"{txt} {sub}".strip())
+            else:
+                headers.append(txt)
+    elif all_trs:
+        headers = [txt or f"Kolom_{i+1}" for i, (txt, _) in enumerate(all_trs[0])]
+
+    norm_h = [h.lower() for h in headers]
+
+    def find_idx(patterns):
+        for i, h in enumerate(norm_h):
+            if any(p in h for p in patterns):
+                return i
+        return -1
+
+    i_plu = find_idx(["plu", "prdcd", "kode"])
+    i_name = find_idx(["deskripsi", "descp", "desc", "nama barang", "nama", "barang"])
+    i_rak = find_idx(["rack", "rak", "shelv", "lokasi"])
+    i_fisik = find_idx(["stock fisik", "stok fisik", "qty fisik", "fisik", "actual", "aktual", "qty so"])
+    i_rp = find_idx(["selisih rupiah", "avg cost", "selisih rp", "rupiah", "nsb", "rp"])
+
+    start = 0 if tbody_trs else 1
+    out = []
+    for row in all_trs[start:]:
+        cells = [txt for txt, _ in row]
+        if len(cells) < 3:
+            continue
+        joined = " ".join(cells).lower()
+        if joined.startswith("total") or "grand total" in joined:
+            continue
+        rp_num = parse_num(cells[i_rp]) if (i_rp != -1 and i_rp < len(cells)) else None
+        fisik_num = parse_num(cells[i_fisik]) if (i_fisik != -1 and i_fisik < len(cells)) else None
+        out.append({
+            "PLU": cells[i_plu] if (i_plu != -1 and i_plu < len(cells)) else "-",
+            "DESP": cells[i_name] if (i_name != -1 and i_name < len(cells)) else "-",
+            "RAK": cells[i_rak] if (i_rak != -1 and i_rak != i_name and i_rak < len(cells)) else "-",
+            "STOK_FISIK": fisik_num if fisik_num is not None else "-",
+            "RUPIAH": round(rp_num) if rp_num is not None else 0,
+        })
+    return out
+
+
+def supabase_login(username: str, password: str) -> dict:
+    u = username.strip()
+    email = u.lower() if "@" in u else f"{u.lower()}@{EMAIL_DOMAIN}"
+    r = requests.post(
+        f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
+        headers={"apikey": SUPABASE_ANON_KEY, "Content-Type": "application/json"},
+        json={"email": email, "password": password},
+        timeout=20,
+    )
+    d = r.json() if r.content else {}
+    if not r.ok or not d.get("access_token"):
+        raise RuntimeError(d.get("error_description") or "Username / password salah.")
+    return d
+
+
+def portal_api(action: str, token: str, body: dict) -> dict:
+    r = requests.post(
+        f"{SUPABASE_URL}/functions/v1/portal-api?action={action}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "apikey": SUPABASE_ANON_KEY,
+            "Content-Type": "application/json",
+        },
+        json=body,
+        timeout=35,
+    )
+    d = r.json() if r.content else {}
+    if not r.ok:
+        raise RuntimeError(d.get("error") or f"HTTP {r.status_code}")
+    return d
 
 
 def df_to_excel_bytes(df: pd.DataFrame, sheet_name: str) -> bytes:
@@ -104,146 +252,174 @@ def df_to_excel_bytes(df: pd.DataFrame, sheet_name: str) -> bytes:
     return buf.getvalue()
 
 
-# ---------------- LOGIN ----------------
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-
-if not st.session_state.logged_in:
-    st.title("🔒 Login Portal Area")
-    pwd = st.text_input("Password Akses", type="password")
+# ---------------- LOGIN (SUPABASE PORTAL) ----------------
+if "access_token" not in st.session_state:
+    st.title("🔒 Login Portal SO & Daily Performance")
+    st.caption("Login menggunakan akun Portal ANOMALI AREA (tanpa input NIK saat tarik data).")
+    uname = st.text_input("Username / Kode Toko")
+    upass = st.text_input("Password", type="password")
     if st.button("Masuk"):
-        if pwd == APP_PASSWORD:
-            st.session_state.logged_in = True
-            st.rerun()
+        if not uname or not upass:
+            st.warning("Isi Username dan Password.")
         else:
-            st.error("Password salah!")
+            try:
+                sess = supabase_login(uname, upass)
+                me = portal_api("me", sess["access_token"], {})
+                st.session_state["access_token"] = sess["access_token"]
+                st.session_state["me"] = me
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
     st.stop()
 
 # ---------------- DASHBOARD ----------------
-col_title, col_logout = st.columns([5, 1])
-with col_title:
-    st.title("📊 Portal Laporan SO & Daily Performance (Excel)")
-with col_logout:
+me = st.session_state.get("me", {})
+token = st.session_state["access_token"]
+
+c_title, c_out = st.columns([5, 1])
+with c_title:
+    st.title("📊 Portal SO & Daily Performance (Auto-Excel)")
+    st.caption(f"👤 {me.get('username', '-')} • Role: {me.get('role', '-')}")
+with c_out:
     if st.button("🚪 Keluar"):
-        st.session_state.logged_in = False
+        st.session_state.clear()
         st.rerun()
-
-c1, c2 = st.columns(2)
-with c1:
-    tgl_pilih = st.date_input("Tanggal Laporan", value=date.today())
-with c2:
-    token_input = st.text_input("Bearer Token (Opsional)", type="password")
-
-tgl_str = tgl_pilih.strftime("%d-%m-%Y")
-auto_save_local = st.checkbox("Auto-simpan file Excel (.xlsx) langsung ke folder aplikasi", value=True)
 
 tab1, tab2 = st.tabs(["📦 Persentase SO (Per Rak)", "📈 Daily Performance (All 21 Toko)"])
 
 # ---------------- TAB 1: PERSENTASE SO ----------------
 with tab1:
     st.subheader("Persentase SO — Urut Per Rak (PLU, DESP, RAK, RUPIAH)")
-    store_options = [f"{k} - {v}" for k, v in ALLOWED_STORES.items()]
-    selected_label = st.selectbox("Pilih Toko (21 Toko Terdaftar)", store_options)
-    selected_kode = selected_label.split(" - ")[0]
+    c1, c2 = st.columns(2)
+    with c1:
+        so_tgl = st.date_input("Tanggal SO", value=date.today(), key="so_tgl_input")
+    with c2:
+        store_opts = [f"{k} - {v}" for k, v in ALLOWED_STORES.items()]
+        selected_label = st.selectbox("Pilih Toko (21 Toko)", store_opts)
+        selected_kode = selected_label.split(" - ")[0]
 
     if st.button("🔄 Tarik Data Persentase SO"):
-        with st.spinner(f"Menarik data SO toko {selected_kode}..."):
+        dmy = so_tgl.strftime("%d-%m-%Y")
+        ymd = so_tgl.strftime("%Y-%m-%d")
+        with st.spinner(f"Menarik Prosentase SO toko {selected_kode} ({dmy})..."):
             try:
-                raw = call_api("so", selected_kode, tgl_str, token_input)
-                if not raw:
-                    st.warning(f"Data SO kosong untuk toko {selected_kode} pada tanggal {tgl_str}.")
-                else:
-                    rows = [
-                        {
-                            "PLU": pick_field(item, ["PLU", "KODE_PLU", "PRDCD"], ""),
-                            "DESP": pick_field(item, ["DESP", "DESKRIPSI", "NAMA_BARANG", "DESC", "DESCRIPTION"], ""),
-                            "RAK": pick_field(item, ["RAK", "KODE_RAK", "NO_RAK", "SHELF"], ""),
-                            "RUPIAH": to_number(pick_field(item, ["RUPIAH", "RP_SELISIH", "SELISIH_RP", "AMOUNT"], 0)),
-                        }
-                        for item in raw
-                    ]
-                    df_so = pd.DataFrame(rows).sort_values(by=["RAK", "PLU"]).reset_index(drop=True)
-                    st.session_state["df_so"] = df_so
-                    st.session_state["so_kode"] = selected_kode
-                    st.session_state["so_tgl"] = tgl_str
-
-                    fname = f"Persentase_SO_{selected_kode}_{tgl_str}.xlsx"
-                    if auto_save_local:
-                        df_so.to_excel(fname, index=False, sheet_name=f"SO_{selected_kode}")
-                        st.success(f"Berhasil memuat {len(df_so)} item & tersimpan otomatis sebagai `{fname}`")
+                res = portal_api(
+                    "proxy",
+                    token,
+                    {
+                        "endpoint_key": "5_4_Selisih_Modifikasi",
+                        "store_id": selected_kode,
+                        "date": ymd,
+                        "method": "GET",
+                        "send_as": "query",
+                        "params": {"dateSo": dmy},
+                    },
+                )
+                if not res.get("ok"):
+                    st.error(res.get("error") or "Gagal menarik data SO.")
+                elif res.get("status") == 204:
+                    st.warning("Data SO kosong untuk tanggal dan toko ini.")
+                elif res.get("base64"):
+                    html_str = base64.b64decode(res["base64"]).decode("utf-8", errors="ignore")
+                    rows = parse_so_html(html_str)
+                    if not rows:
+                        st.warning("Tidak ada item selisih SO pada tanggal ini.")
                     else:
-                        st.success(f"Berhasil memuat {len(df_so)} item untuk toko {selected_kode}.")
+                        df_so = pd.DataFrame(rows).sort_values(by=["RAK", "PLU"]).reset_index(drop=True)
+                        st.session_state["df_so"] = df_so
+                        st.session_state["so_meta"] = (selected_kode, dmy)
+                        st.success(f"Berhasil menarik {len(df_so)} item SO toko {selected_kode}!")
+                else:
+                    st.warning("Format response bukan HTML yang diharapkan.")
             except Exception as e:
-                st.error(f"Gagal menarik data SO: {e}")
+                st.error(f"Gagal menarik SO: {e}")
 
     if "df_so" in st.session_state:
         df_so = st.session_state["df_so"]
-        kode_saved = st.session_state.get("so_kode", selected_kode)
-        tgl_saved = st.session_state.get("so_tgl", tgl_str)
+        kode_s, dmy_s = st.session_state["so_meta"]
         st.dataframe(df_so, use_container_width=True)
         st.download_button(
-            label="📥 Download Excel SO (.xlsx)",
-            data=df_to_excel_bytes(df_so, f"SO_{kode_saved}"),
-            file_name=f"Persentase_SO_{kode_saved}_{tgl_saved}.xlsx",
+            "📥 Download Excel SO (.xlsx)",
+            data=df_to_excel_bytes(df_so, f"SO_{kode_s}"),
+            file_name=f"Persentase_SO_{kode_s}_{dmy_s}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-# ---------------- TAB 2: DAILY PERFORMANCE ----------------
+# ---------------- TAB 2: DAILY PERFORMANCE 21 TOKO ----------------
 with tab2:
-    st.subheader("Auto-Tarik Daily Performance (21 Toko) & Rekam ke Excel")
-    if st.button("🚀 Tarik Semua 21 Toko & Rekam Excel"):
-        progress = st.progress(0)
-        status_text = st.empty()
-        all_rows = []
+    st.subheader("Auto-Tarik Daily Performance 21 Toko (NET_SALES, SPD, STD, APC, GM%, GM_RUPIAH)")
+    c1, c2 = st.columns(2)
+    with c1:
+        dp_from = st.date_input("Dari Tanggal", value=date.today(), key="dp_from")
+    with c2:
+        dp_to = st.date_input("Sampai Tanggal", value=date.today(), key="dp_to")
+
+    if st.button("🚀 Tarik Semua 21 Toko"):
+        p1 = dp_from.strftime("%d-%m-%Y")
+        p2 = dp_to.strftime("%d-%m-%Y")
+        date_key = f"{dp_from.strftime('%Y-%m-%d')}_sd_{dp_to.strftime('%Y-%m-%d')}"
+        entries = list(ALLOWED_STORES.items())
+        prog = st.progress(0)
+        status_box = st.empty()
+        rows_all = []
         failed = []
         last_err = ""
-        entries = list(ALLOWED_STORES.items())
 
         for i, (kode, nama) in enumerate(entries):
-            status_text.info(f"Menarik ({i + 1}/{len(entries)}): {kode} - {nama}...")
-            progress.progress((i + 1) / len(entries))
+            status_box.info(f"Menarik ({i+1}/{len(entries)}): {kode} - {nama}...")
+            prog.progress((i + 1) / len(entries))
             try:
-                recs = call_api("daily", kode, tgl_str, token_input)
-                for r in recs:
-                    all_rows.append({
+                res = portal_api(
+                    "proxy",
+                    token,
+                    {
+                        "endpoint_key": "6_1_Report_Daily_Performance",
+                        "store_id": kode,
+                        "date": date_key,
+                        "method": "GET",
+                        "send_as": "query",
+                        "params": {"periode1": p1, "periode2": p2},
+                        "silent_log": True,
+                    },
+                )
+                if res.get("ok") and res.get("base64"):
+                    html_str = base64.b64decode(res["base64"]).decode("utf-8", errors="ignore")
+                    parsed = parse_daily_performance_html(html_str)
+                    rows_all.append({
                         "KODE_TOKO": kode,
                         "NAMA_TOKO": nama,
-                        "TANGGAL": tgl_str,
-                        "NET_SALES": to_number(pick_field(r, ["NET_SALES", "NETSALES", "SALES", "OMZET"], 0)),
-                        "SPD": to_number(pick_field(r, ["SPD"], 0)),
-                        "STD": to_number(pick_field(r, ["STD"], 0)),
-                        "APC": to_number(pick_field(r, ["APC"], 0)),
-                        "GM%": to_number(pick_field(r, ["GM%", "GM_PERSEN", "GM_PCT", "GMPERSEN", "GM_PERCENT"], 0)),
-                        "GM_RUPIAH": to_number(pick_field(r, ["GM_RUPIAH", "GM_RP", "GMRUPIAH", "GM"], 0)),
+                        "PERIODE": f"{p1} s/d {p2}" if p1 != p2 else p1,
+                        "NET_SALES": parsed["NET_SALES"],
+                        "SPD": parsed["SPD"],
+                        "STD": parsed["STD"],
+                        "APC": parsed["APC"],
+                        "GM%": parsed["GM%"],
+                        "GM_RUPIAH": parsed["GM_RUPIAH"],
                     })
+                else:
+                    failed.append(kode)
+                    last_err = res.get("error") or f"Status {res.get('status')}"
             except Exception as e:
                 failed.append(kode)
                 last_err = str(e)
             time.sleep(0.15)
 
-        if all_rows:
-            df_daily = pd.DataFrame(all_rows)
-            st.session_state["df_daily"] = df_daily
-            st.session_state["daily_tgl"] = tgl_str
-
-            fname = f"Daily_Performance_21Toko_{tgl_str}.xlsx"
-            if auto_save_local:
-                df_daily.to_excel(fname, index=False, sheet_name="Daily_Perf_21_Toko")
+        if rows_all:
+            df_dp = pd.DataFrame(rows_all)
+            st.session_state["df_dp"] = df_dp
+            st.session_state["dp_meta"] = p2 if p1 == p2 else f"{p1}_sd_{p2}"
             info_gagal = f" | Gagal ({len(failed)}): {', '.join(failed)}" if failed else ""
-            status_text.success(
-                f"Selesai! Terkumpul {len(df_daily)} baris{info_gagal}."
-                + (f" Tersimpan otomatis sebagai `{fname}`" if auto_save_local else "")
-            )
+            status_box.success(f"Selesai! Berhasil menarik {len(df_dp)}/{len(entries)} toko{info_gagal}.")
         else:
-            status_text.error(f"Tidak ada data Daily Performance yang berhasil ditarik. Detail: {last_err}")
+            status_box.error(f"Tidak ada data Daily Performance yang berhasil ditarik. Detail: {last_err}")
 
-    if "df_daily" in st.session_state:
-        df_daily = st.session_state["df_daily"]
-        tgl_saved = st.session_state.get("daily_tgl", tgl_str)
-        st.dataframe(df_daily, use_container_width=True)
+    if "df_dp" in st.session_state:
+        df_dp = st.session_state["df_dp"]
+        meta = st.session_state["dp_meta"]
+        st.dataframe(df_dp, use_container_width=True)
         st.download_button(
-            label="📥 Download Excel All 21 Toko (.xlsx)",
-            data=df_to_excel_bytes(df_daily, "Daily_Perf_21_Toko"),
-            file_name=f"Daily_Performance_21Toko_{tgl_saved}.xlsx",
+            "📥 Download Excel All 21 Toko (.xlsx)",
+            data=df_to_excel_bytes(df_dp, "Daily_Perf_21_Toko"),
+            file_name=f"Daily_Performance_21Toko_{meta}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
