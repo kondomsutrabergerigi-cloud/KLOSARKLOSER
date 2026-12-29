@@ -7,6 +7,8 @@ from html.parser import HTMLParser
 import pandas as pd
 import requests
 import streamlit as st
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
 
 st.set_page_config(page_title="Portal SO & Daily Performance", page_icon="📊", layout="wide")
 
@@ -26,55 +28,62 @@ ALLOWED_STORES = {
 
 
 class SimpleTableParser(HTMLParser):
+    """Stack-based HTML table parser (mendukung nested <table>)."""
     def __init__(self):
         super().__init__()
         self.tables = []
-        self._in_table = 0
-        self._cur_table = None
-        self._in_section = "tbody"
-        self._cur_row = None
-        self._cur_cell = None
-        self._cur_colspan = 1
+        self._stack = []
 
     def handle_starttag(self, tag, attrs):
         attrs_d = dict(attrs)
         if tag == "table":
-            self._in_table += 1
-            if self._in_table == 1:
-                self._cur_table = {"thead": [], "tbody": []}
-                self._in_section = "tbody"
-        elif self._in_table == 1:
+            tbl = {
+                "class": (attrs_d.get("class") or "").lower(),
+                "thead": [],
+                "tbody": [],
+                "section": "tbody",
+                "cur_row": None,
+                "cur_cell": None,
+                "cur_colspan": 1,
+            }
+            self._stack.append(tbl)
+            self.tables.append(tbl)
+        elif self._stack:
+            tbl = self._stack[-1]
             if tag == "thead":
-                self._in_section = "thead"
+                tbl["section"] = "thead"
             elif tag == "tbody":
-                self._in_section = "tbody"
+                tbl["section"] = "tbody"
             elif tag == "tr":
-                self._cur_row = []
-            elif tag in ("td", "th") and self._cur_row is not None:
-                self._cur_cell = []
+                tbl["cur_row"] = []
+            elif tag in ("td", "th") and tbl["cur_row"] is not None:
+                tbl["cur_cell"] = []
                 try:
-                    self._cur_colspan = max(1, int(attrs_d.get("colspan", 1)))
+                    tbl["cur_colspan"] = max(1, int(attrs_d.get("colspan", 1)))
                 except ValueError:
-                    self._cur_colspan = 1
+                    tbl["cur_colspan"] = 1
 
     def handle_data(self, data):
-        if self._in_table == 1 and self._cur_cell is not None:
-            self._cur_cell.append(data)
+        if self._stack:
+            tbl = self._stack[-1]
+            if tbl["cur_cell"] is not None:
+                tbl["cur_cell"].append(data)
 
     def handle_endtag(self, tag):
-        if tag in ("td", "th") and self._in_table == 1 and self._cur_cell is not None:
-            txt = re.sub(r"\s+", " ", "".join(self._cur_cell).replace("\xa0", " ")).strip()
-            self._cur_row.append((txt, self._cur_colspan))
-            self._cur_cell = None
-        elif tag == "tr" and self._in_table == 1 and self._cur_row is not None:
-            if self._cur_table is not None and self._cur_row:
-                self._cur_table[self._in_section].append(self._cur_row)
-            self._cur_row = None
+        if not self._stack:
+            return
+        tbl = self._stack[-1]
+        if tag in ("td", "th") and tbl["cur_cell"] is not None:
+            txt = re.sub(r"\s+", " ", "".join(tbl["cur_cell"]).replace("\xa0", " ")).strip()
+            if tbl["cur_row"] is not None:
+                tbl["cur_row"].append((txt, tbl["cur_colspan"]))
+            tbl["cur_cell"] = None
+        elif tag == "tr" and tbl["cur_row"] is not None:
+            if tbl["cur_row"]:
+                tbl[tbl["section"]].append(tbl["cur_row"])
+            tbl["cur_row"] = None
         elif tag == "table":
-            if self._in_table == 1 and self._cur_table is not None:
-                self.tables.append(self._cur_table)
-                self._cur_table = None
-            self._in_table = max(0, self._in_table - 1)
+            self._stack.pop()
 
 
 def parse_num(val):
@@ -86,7 +95,7 @@ def parse_num(val):
     if not s:
         return None
     neg = s.startswith("-") or (s.startswith("(") and s.endswith(")"))
-    s = re.sub(r"[()Rp\s]", "", s, flags=re.IGNORECASE).lstrip("-")
+    s = re.sub(r"[()Rp\s%]", "", s, flags=re.IGNORECASE).lstrip("-")
     if re.match(r"^\d{1,3}(\.\d{3})+(,\d+)?$", s):
         s = s.replace(".", "").replace(",", ".")
     elif re.match(r"^\d{1,3}(,\d{3})+(\.\d+)?$", s):
@@ -118,9 +127,9 @@ def parse_daily_performance_html(html_str: str) -> dict:
     res = {
         "NET_SALES": 0,
         "SPD": 0,
-        "STD": 0,
+        "STD": 0.0,
         "APC": 0,
-        "GM%": 0,
+        "GM_PCT_RAW": 0.0,  # disimpan sebagai desimal (0.1851 untuk 18.51%)
         "GM_RUPIAH": 0,
     }
     if tot_cells and len(tot_cells) > 1:
@@ -143,10 +152,10 @@ def parse_daily_performance_html(html_str: str) -> dict:
         if len(avg_cells) > 9:
             gm_pct = parse_num(avg_cells[9])
             if gm_pct is not None:
-                res["GM%"] = round(gm_pct, 2)
+                res["GM_PCT_RAW"] = round(gm_pct / 100.0, 6)
 
-    if res["NET_SALES"] and res["GM%"]:
-        res["GM_RUPIAH"] = round(res["NET_SALES"] * res["GM%"] / 100)
+    if res["NET_SALES"] and res["GM_PCT_RAW"]:
+        res["GM_RUPIAH"] = round(res["NET_SALES"] * res["GM_PCT_RAW"])
     return res
 
 
@@ -155,7 +164,12 @@ def parse_so_html(html_str: str) -> list:
     parser.feed(html_str)
     if not parser.tables:
         return []
-    best = max(parser.tables, key=lambda t: len(t["thead"]) + len(t["tbody"]))
+
+    # Prioritaskan table.datatable, kalau tidak ada pilih tabel dengan baris terbanyak
+    dt_tables = [t for t in parser.tables if "datatable" in t["class"]]
+    candidates = dt_tables if dt_tables else parser.tables
+    best = max(candidates, key=lambda t: len(t["thead"]) + len(t["tbody"]))
+
     thead_trs = best["thead"]
     tbody_trs = best["tbody"]
     all_trs = tbody_trs if tbody_trs else thead_trs
@@ -192,7 +206,7 @@ def parse_so_html(html_str: str) -> list:
     i_fisik = find_idx(["stock fisik", "stok fisik", "qty fisik", "fisik", "actual", "aktual", "qty so"])
     i_rp = find_idx(["selisih rupiah", "avg cost", "selisih rp", "rupiah", "nsb", "rp"])
 
-    start = 0 if tbody_trs else 1
+    start = 0 if (thead_trs and tbody_trs) else 1
     out = []
     for row in all_trs[start:]:
         cells = [txt for txt, _ in row]
@@ -245,10 +259,39 @@ def portal_api(action: str, token: str, body: dict) -> dict:
     return d
 
 
-def df_to_excel_bytes(df: pd.DataFrame, sheet_name: str) -> bytes:
+def df_to_excel_bytes(df: pd.DataFrame, sheet_name: str, formats: dict = None) -> bytes:
+    """Export DataFrame ke Excel dengan format ribuan, desimal, persen, header rapi & auto-width."""
     buf = io.BytesIO()
+    sname = sheet_name[:31]
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name=sheet_name[:31])
+        df.to_excel(writer, index=False, sheet_name=sname)
+        ws = writer.sheets[sname]
+
+        # Gaya header
+        hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        hdr_font = Font(color="FFFFFF", bold=True)
+        for col_idx in range(1, len(df.columns) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = hdr_fill
+            cell.font = hdr_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        # Format angka per kolom
+        if formats:
+            for col_idx, col_name in enumerate(df.columns, start=1):
+                fmt = formats.get(col_name)
+                if fmt:
+                    for row_idx in range(2, len(df) + 2):
+                        ws.cell(row=row_idx, column=col_idx).number_format = fmt
+
+        # Auto-fit lebar kolom
+        for col_idx, col_name in enumerate(df.columns, start=1):
+            max_len = len(str(col_name))
+            for val in df[col_name].astype(str):
+                if len(val) > max_len:
+                    max_len = len(val)
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 4, 12), 45)
+
     return buf.getvalue()
 
 
@@ -324,6 +367,8 @@ with tab1:
                     rows = parse_so_html(html_str)
                     if not rows:
                         st.warning("Tidak ada item selisih SO pada tanggal ini.")
+                        with st.expander("🔍 Lihat cuplikan HTML mentah dari server"):
+                            st.code(html_str[:2500], language="html")
                     else:
                         df_so = pd.DataFrame(rows).sort_values(by=["RAK", "PLU"]).reset_index(drop=True)
                         st.session_state["df_so"] = df_so
@@ -337,10 +382,17 @@ with tab1:
     if "df_so" in st.session_state:
         df_so = st.session_state["df_so"]
         kode_s, dmy_s = st.session_state["so_meta"]
-        st.dataframe(df_so, use_container_width=True)
+        st.dataframe(
+            df_so,
+            use_container_width=True,
+            column_config={
+                "RUPIAH": st.column_config.NumberColumn("RUPIAH", format="Rp %d"),
+            },
+        )
+        so_formats = {"STOK_FISIK": "#,##0", "RUPIAH": "#,##0"}
         st.download_button(
             "📥 Download Excel SO (.xlsx)",
-            data=df_to_excel_bytes(df_so, f"SO_{kode_s}"),
+            data=df_to_excel_bytes(df_so, f"SO_{kode_s}", so_formats),
             file_name=f"Persentase_SO_{kode_s}_{dmy_s}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -393,7 +445,7 @@ with tab2:
                         "SPD": parsed["SPD"],
                         "STD": parsed["STD"],
                         "APC": parsed["APC"],
-                        "GM%": parsed["GM%"],
+                        "GM%": parsed["GM_PCT_RAW"],
                         "GM_RUPIAH": parsed["GM_RUPIAH"],
                     })
                 else:
@@ -416,10 +468,31 @@ with tab2:
     if "df_dp" in st.session_state:
         df_dp = st.session_state["df_dp"]
         meta = st.session_state["dp_meta"]
-        st.dataframe(df_dp, use_container_width=True)
+        df_preview = df_dp.copy()
+        df_preview["GM%"] = df_preview["GM%"] * 100  # tampilkan 18.51% di tabel Streamlit
+        st.dataframe(
+            df_preview,
+            use_container_width=True,
+            column_config={
+                "NET_SALES": st.column_config.NumberColumn("NET_SALES", format="Rp %d"),
+                "SPD": st.column_config.NumberColumn("SPD", format="Rp %d"),
+                "STD": st.column_config.NumberColumn("STD", format="%.2f"),
+                "APC": st.column_config.NumberColumn("APC", format="Rp %d"),
+                "GM%": st.column_config.NumberColumn("GM%", format="%.2f%%"),
+                "GM_RUPIAH": st.column_config.NumberColumn("GM_RUPIAH", format="Rp %d"),
+            },
+        )
+        dp_formats = {
+            "NET_SALES": "#,##0",
+            "SPD": "#,##0",
+            "STD": "#,##0.00",
+            "APC": "#,##0",
+            "GM%": "0.00%",
+            "GM_RUPIAH": "#,##0",
+        }
         st.download_button(
             "📥 Download Excel All 21 Toko (.xlsx)",
-            data=df_to_excel_bytes(df_dp, "Daily_Perf_21_Toko"),
+            data=df_to_excel_bytes(df_dp, "Daily_Perf_21_Toko", dp_formats),
             file_name=f"Daily_Performance_21Toko_{meta}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
