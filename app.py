@@ -165,7 +165,6 @@ def parse_so_html(html_str: str) -> list:
     if not parser.tables:
         return []
 
-    # Prioritaskan table.datatable, kalau tidak ada pilih tabel dengan baris terbanyak
     dt_tables = [t for t in parser.tables if "datatable" in t["class"]]
     candidates = dt_tables if dt_tables else parser.tables
     best = max(candidates, key=lambda t: len(t["thead"]) + len(t["tbody"]))
@@ -267,7 +266,6 @@ def df_to_excel_bytes(df: pd.DataFrame, sheet_name: str, formats: dict = None) -
         df.to_excel(writer, index=False, sheet_name=sname)
         ws = writer.sheets[sname]
 
-        # Gaya header
         hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
         hdr_font = Font(color="FFFFFF", bold=True)
         for col_idx in range(1, len(df.columns) + 1):
@@ -276,7 +274,6 @@ def df_to_excel_bytes(df: pd.DataFrame, sheet_name: str, formats: dict = None) -
             cell.font = hdr_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
-        # Format angka per kolom
         if formats:
             for col_idx, col_name in enumerate(df.columns, start=1):
                 fmt = formats.get(col_name)
@@ -284,7 +281,6 @@ def df_to_excel_bytes(df: pd.DataFrame, sheet_name: str, formats: dict = None) -
                     for row_idx in range(2, len(df) + 2):
                         ws.cell(row=row_idx, column=col_idx).number_format = fmt
 
-        # Auto-fit lebar kolom
         for col_idx, col_name in enumerate(df.columns, start=1):
             max_len = len(str(col_name))
             for val in df[col_name].astype(str):
@@ -332,7 +328,7 @@ tab1, tab2 = st.tabs(["📦 Persentase SO (Per Rak)", "📈 Daily Performance (A
 
 # ---------------- TAB 1: PERSENTASE SO ----------------
 with tab1:
-    st.subheader("Persentase SO — Urut Per Rak (PLU, DESP, RAK, RUPIAH)")
+    st.subheader("Persentase SO — Urut Per Rak (Selisih Rp ≠ 0)")
     c1, c2 = st.columns(2)
     with c1:
         so_tgl = st.date_input("Tanggal SO", value=date.today(), key="so_tgl_input")
@@ -370,10 +366,22 @@ with tab1:
                         with st.expander("🔍 Lihat cuplikan HTML mentah dari server"):
                             st.code(html_str[:2500], language="html")
                     else:
-                        df_so = pd.DataFrame(rows).sort_values(by=["RAK", "PLU"]).reset_index(drop=True)
-                        st.session_state["df_so"] = df_so
-                        st.session_state["so_meta"] = (selected_kode, dmy)
-                        st.success(f"Berhasil menarik {len(df_so)} item SO toko {selected_kode}!")
+                        df_so = pd.DataFrame(rows)
+                        total_awal = len(df_so)
+                        # Otomatis buang yang selisih RUPIAH = 0
+                        df_so = df_so[df_so["RUPIAH"].fillna(0) != 0]
+                        if df_so.empty:
+                            st.info(f"✅ Dari {total_awal} item, tidak ada yang memiliki selisih rupiah (semua Rp 0).")
+                            st.session_state.pop("df_so", None)
+                        else:
+                            # Tetap sortir per RAK, lalu PLU
+                            df_so = df_so.sort_values(by=["RAK", "PLU"]).reset_index(drop=True)
+                            st.session_state["df_so"] = df_so
+                            st.session_state["so_meta"] = (selected_kode, dmy)
+                            st.success(
+                                f"Berhasil menarik {len(df_so)} item berselisih "
+                                f"(dari {total_awal} total item, Rp 0 otomatis dibuang) — urut per RAK."
+                            )
                 else:
                     st.warning("Format response bukan HTML yang diharapkan.")
             except Exception as e:
@@ -469,7 +477,7 @@ with tab2:
         df_dp = st.session_state["df_dp"]
         meta = st.session_state["dp_meta"]
         df_preview = df_dp.copy()
-        df_preview["GM%"] = df_preview["GM%"] * 100  # tampilkan 18.51% di tabel Streamlit
+        df_preview["GM%"] = df_preview["GM%"] * 100
         st.dataframe(
             df_preview,
             use_container_width=True,
